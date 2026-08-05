@@ -346,7 +346,7 @@ def run_chunked_predictions(
                     slice_to_original=slice_to_original,
                     slice_mode=slice_mode,
                     requested_outputs=requested_outputs,
-                    verbose=False,
+                    verbose=True,
                 )
 
                 agp.save_predictions(chunk_long, chunk_file)

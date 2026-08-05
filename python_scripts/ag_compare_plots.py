@@ -71,7 +71,69 @@ DEFAULT_REGION_SET_PALETTE = [
 # alternatives - see plot_modality_comparison()'s docstring.
 
 
-# ── FUNCTION 1: collapse_strand_for_comparison ────────────────────────────────
+DEFAULT_TRACK_PALETTE = [
+    '#e41a1c', '#377eb8', '#4daf4a', '#984ea3', '#ff7f00',
+    '#a65628', '#f781bf', '#999999', '#66c2a5', '#fc8d62',
+    '#8da0cb', '#e78ac3', '#a6d854', '#ffd92f', '#e5c494', '#b3b3b3',
+]
+# A SEPARATE qualitative palette from DEFAULT_REGION_SET_PALETTE (Set1+Set2
+# colours, deliberately different hues) - used ONLY to colour individual
+# POINTS by which TRACK they came from, when a facet pools more than one
+# distinct track (see plot_modality_comparison()'s docstring). Kept visually
+# distinct from the region-set palette so the two colour axes (box fill =
+# region_set, point colour = track) are never confusable with each other.
+
+TRACK_IDENTITY_COL = '_track_identity'
+# The name of a synthetic column this module computes internally. NEVER a
+# real column in summary_tbl - added, used, and left in place on the
+# returned/working copy only.
+
+
+def build_track_identity(df: pd.DataFrame, include_strand: bool = True) -> pd.Series:
+    """
+    function contract ────────────────────────────────────────────────────────
+      name      : build_track_identity
+      purpose   : Build a string that uniquely identifies which TRACK each
+                  row's value came from - the ONLY grouping guaranteed never
+                  to silently combine two genuinely different tracks.
+      param 1   : df — DataFrame — must contain some subset of
+                  'biosample_name', 'name', 'strand'.
+      param 2   : include_strand — bool — set False after strand-collapsing
+                  (collapse_strand_for_comparison()), since a collapsed row
+                  no longer represents one specific, separately-identifiable
+                  strand-track - including the (arbitrary, per-region
+                  "winning") strand value in the identity at that point would
+                  be misleading, not clarifying.
+      returns   : pd.Series of strings, same index as df.
+    ───────────────────────────────────────────────────────────────────────────
+
+    WHY THIS EXISTS, PRECISELY:
+        'name' alone is usually descriptive (e.g. "CL:0002618 Histone
+        ChIP-seq H3K4me1") but is NOT guaranteed unique on its own - two
+        rows can share an identical 'name' while being genuinely different
+        tracks distinguished only by 'strand' (confirmed directly earlier in
+        this project: 'hCAGE CL:0000182' appears as both a '+' and a '-'
+        track). Grouping by a coarser label instead - 'histone_mark',
+        'transcription_factor', or 'biosample_name' alone - is WORSE: those
+        routinely span multiple distinct tracks (e.g. the same histone mark
+        measured in two different biosamples), and using them as a facet key
+        silently pools those tracks' values into one shared distribution.
+        (biosample_name, name, strand) together are the finest columns this
+        pipeline carries that can distinguish tracks - combining all three
+        (when present) is the only default that never merges two distinct
+        tracks without the caller explicitly asking for it.
+    """
+    id_cols = [c for c in ('biosample_name', 'name') if c in df.columns]
+    if include_strand and 'strand' in df.columns:
+        id_cols = id_cols + ['strand']
+
+    if not id_cols:
+        return pd.Series(['unknown_track'] * len(df), index=df.index)
+
+    return df[id_cols].astype(str).agg(' | '.join, axis=1)
+
+
+
 
 def collapse_strand_for_comparison(
     summary_tbl: pd.DataFrame,
@@ -243,8 +305,9 @@ def plot_modality_comparison(
     modality: str,
     region_set_col: str = 'region_set',
     facet_by: Optional[str] = None,
-    top_n_tf: int = DEFAULT_TOP_N_TF,
-    explicit_tf_list: Optional[Sequence[str]] = None,
+    pool_all: bool = False,
+    top_n_tracks: Optional[int] = None,
+    explicit_track_list: Optional[Sequence[str]] = None,
     region_set_colors: Optional[Dict[str, str]] = None,
     collapse_strand: Optional[bool] = None,
     log_scale: Optional[bool] = None,
@@ -257,9 +320,12 @@ def plot_modality_comparison(
     function contract ────────────────────────────────────────────────────────
       name      : plot_modality_comparison
       purpose   : Box-plot ONE modality's selected summary statistic, with
-                  one box per region_set, faceted appropriately for that
-                  modality (histone marks and CHIP_TF get sub-facets; other
-                  modalities get one panel).
+                  one box per region_set. SAFE BY DEFAULT: one panel per
+                  DISTINCT TRACK (biosample_name + name + strand) - tracks
+                  are NEVER merged into a shared distribution unless the
+                  caller explicitly asks for it (facet_by set to something
+                  coarser, or pool_all=True) - and even then, the merge is
+                  never silent (see "ON POOLING" below).
       param 1   : summary_tbl — DataFrame — must already have gone through
                   ag_summarize.apply_modality_rules() (has 'selected_value',
                   'selected_value_stat') and must have a region_set_col
@@ -268,50 +334,69 @@ def plot_modality_comparison(
                   Only rows with this output_type are plotted.
       param 3   : region_set_col — str — column naming each row's comparison
                   group (e.g. 'condition_A' / 'condition_B').
-      param 4   : facet_by — str or None. Defaults (per modality) to
-                  'histone_mark' for CHIP_HISTONE, 'transcription_factor' for
-                  CHIP_TF, and None (single panel) for everything else. Pass
-                  explicitly to override.
-      param 5   : top_n_tf / explicit_tf_list — see select_top_tracks(); only
-                  used when modality == 'CHIP_TF'.
-      param 6   : region_set_colors — dict {region_set_name: hex_color} or
+      param 4   : facet_by — str or None. None (the DEFAULT) facets by the
+                  FULL track identity - one panel per distinct track, always
+                  safe. Pass an explicit COARSER column (e.g.
+                  'histone_mark', 'transcription_factor', 'biosample_name')
+                  ONLY if you deliberately want to POOL every track sharing
+                  that value into one shared box/distribution - doing so
+                  triggers the pooling warning/track-colouring below.
+      param 5   : pool_all — bool — if True, ignores facet_by entirely and
+                  draws ONE panel with EVERY track for this modality pooled
+                  together. Also triggers the pooling warning/track-
+                  colouring below. Use only when you deliberately want a
+                  whole-modality overview, not a per-track view.
+      param 6   : top_n_tracks / explicit_track_list — optional narrowing:
+                  keep only the top-N distinct tracks by variance, or an
+                  explicit list of track identities to keep. This REMOVES
+                  low-signal tracks from the figure entirely (they simply
+                  do not get a panel) - it never merges the tracks that ARE
+                  kept. None (the default) keeps every distinct track -
+                  no narrowing happens unless you explicitly ask for it.
+      param 7   : region_set_colors — dict {region_set_name: hex_color} or
                   None. None uses DEFAULT_REGION_SET_PALETTE, cycling if
-                  there are more region sets than palette entries. PASS THIS
-                  to set custom colours per region set - e.g.
-                  {'treated': '#d62728', 'control': '#1f77b4'}.
-      param 7   : collapse_strand — bool or None. None/False (the DEFAULT):
-                  do NOT collapse - RNA_SEQ/CAGE/PROCAP are instead faceted
-                  by 'strand' automatically, so +/-/. each get their own
-                  panel (no lumping, no silent information loss). Pass
-                  True to instead collapse each region/track down to
-                  whichever strand has the largest magnitude - appropriate
-                  for cross-region comparisons where per-region strand
-                  identity isn't itself meaningful (see
-                  collapse_strand_for_comparison()'s docstring) - doing so
-                  ALWAYS prints an explicit warning (when verbose=True)
-                  about the information being discarded.
-      param 8   : log_scale — bool or None. None = auto (True for CHIP_TF,
+                  there are more region sets than palette entries. This
+                  colours BOX FILL only (one colour per region set) - see
+                  "ON POOLING" for the separate track-colour axis.
+      param 8   : collapse_strand — bool or None. None/False (the DEFAULT):
+                  do NOT collapse - strand becomes part of the default track
+                  identity instead (a '+' and a '-' track are simply two
+                  different panels). Pass True to collapse each region/track
+                  down to whichever strand has the largest magnitude -
+                  appropriate ONLY for cross-region comparisons where
+                  per-region strand identity isn't itself meaningful (see
+                  collapse_strand_for_comparison()'s docstring) - always
+                  prints an explicit warning when used.
+      param 9   : log_scale — bool or None. None = auto (True for CHIP_TF,
                   given its wide dynamic range across TFs; False elsewhere).
-      param 9   : show_points — bool — overlay individual region values as
+      param 10  : show_points — bool — overlay individual region values as
                   jittered points on top of each box.
-      param 10  : fig_width_per_facet / fig_height — float — figure sizing.
-      param 11  : verbose — bool — report what is being plotted/dropped/
-                  collapsed, and where the underlying values live for
+      param 11  : fig_width_per_facet / fig_height — float — figure sizing.
+                  NOTE: the safe per-track default can produce MANY panels
+                  for modalities with many tracks (e.g. CHIP_HISTONE with
+                  10 marks x 2 biosamples = up to 20 panels) - this is
+                  intentional (showing every track is the safe behaviour),
+                  not a bug; use top_n_tracks to narrow the FIGURE if that
+                  many panels is unwieldy.
+      param 12  : verbose — bool — report what is being plotted/dropped/
+                  collapsed/pooled, and where the underlying values live for
                   further analysis.
       returns   : matplotlib Figure.
       assumes   : summary_tbl already ran through apply_modality_rules(); the
-                  caller is responsible for building/labelling region_set_col
-                  (e.g. via pd.concat of multiple summarize_signals() runs,
-                  each tagged before concatenation).
+                  caller is responsible for building/labelling region_set_col.
     ───────────────────────────────────────────────────────────────────────────
 
-    ON COLOUR: region_set_colors controls the colour of each BOX (one colour
-    per region set, consistent across every facet in this figure) - this is
-    the axis the user asked to be able to override. HISTONE_COLORS (imported
-    from ag_plots, not a parameter here) is used only for the STRIP of small
-    coloured tick marks along each histone facet's title, so a CHIP_HISTONE
-    comparison figure is visually traceable back to the same colour used for
-    that mark in the earlier per-region ag_plots figures.
+    ON POOLING (facet_by set coarser than track identity, or pool_all=True):
+        Whenever a facet's rows span MORE than one distinct track, this
+        function:
+          1. Prints an explicit, unmissable warning naming every track that
+             got combined into that panel (never silent).
+          2. Colours the individual scatter POINTS by which track they came
+             from (DEFAULT_TRACK_PALETTE - a separate colour axis from
+             region_set_colors), with a legend, so the pooling is visually
+             obvious rather than looking like one homogeneous track.
+        Box fill colour (region_set_colors) is unchanged either way - it
+        always indicates region_set, never track.
     """
 
     modality_rows = summary_tbl[summary_tbl['output_type'] == modality].copy()
@@ -330,85 +415,66 @@ def plot_modality_comparison(
             "combined = pd.concat([summary_A, summary_B])."
         )
 
-    # ── auto-decide collapse_strand, facet_by, log_scale per modality ──────
     if collapse_strand is None:
         collapse_strand = False
-        # CHANGED DEFAULT: previously defaulted to True for stranded
-        # modalities, silently collapsing +/-/. down to one row per
-        # region/track (whichever strand had the largest magnitude). The
-        # user wants NO lumping and NO silent collapsing by default - all
-        # three strands should be visible unless the user explicitly opts
-        # into collapsing (see the warning below when they do).
-
-    if facet_by is None:
-        if modality == 'CHIP_HISTONE':
-            facet_by = 'histone_mark'
-        elif modality == 'CHIP_TF':
-            facet_by = 'transcription_factor'
-        elif modality in STRANDED_MODALITIES and not collapse_strand:
-            facet_by = 'strand'
-            # DEFAULT for stranded modalities: facet by strand instead of
-            # collapsing OR lumping. Without this, leaving collapse_strand=
-            # False with facet_by=None would put +/-/. rows all in ONE box,
-            # which is the "lumping" behaviour the user explicitly does NOT
-            # want - faceting by strand is what actually shows all three
-            # cleanly, side by side.
-        # else: stays None -> single panel.
-
-    if collapse_strand and facet_by == 'strand':
-        # Contradiction: collapsing already reduces each region/track to a
-        # SINGLE winning-strand row, so faceting by the (now mostly
-        # meaningless, since it varies per-region-by-construction) leftover
-        # 'strand' label would not show a clean 3-way split of the original
-        # data - it would show an arbitrary, uninterpretable split driven by
-        # which strand happened to win in which region. Force back to a
-        # single panel instead.
-        if verbose:
-            print("  NOTE: collapse_strand=True together with facet_by="
-                  "'strand' would facet by an arbitrary per-region 'winning "
-                  "strand' label, not a clean +/-/. split - forcing a single "
-                  "panel instead (facet_by=None).")
-        facet_by = None
-
-    if log_scale is None:
-        log_scale = (modality == 'CHIP_TF')
-
-    if collapse_strand and verbose:
-        print(f'  *** WARNING: collapse_strand=True for {modality} - each '
-              'region/track is reduced to ONLY its largest-magnitude strand '
-              "(+/-/.), DISCARDING the other strand(s)' values entirely. "
-              'This is appropriate for cross-region comparisons (strand '
-              'identity is not consistent across different regions) but '
-              'loses information within any single well-annotated locus. '
-              'Set collapse_strand=False (the default) to see all strands.')
-        # UNCONDITIONAL warning whenever collapsing is used, regardless of
-        # whether the caller passed collapse_strand=True explicitly or (in
-        # principle, if ever re-added) it was chosen automatically - the
-        # point is that this lossy step is NEVER silent.
-
-    if verbose:
-        print(f'[plot_modality_comparison] modality={modality} | '
-              f'facet_by={facet_by} | collapse_strand={collapse_strand} | '
-              f'log_scale={log_scale}')
+        # DEFAULT: do NOT collapse - strand becomes part of the default
+        # track identity instead, so +/-/. simply become separate panels
+        # rather than being lumped or thrown away.
 
     if collapse_strand:
         modality_rows = collapse_strand_for_comparison(modality_rows)
         if verbose:
             print(f'  strand collapsed: {len(modality_rows)} row(s) remain '
                   '(one per region/track, at most).')
+            print(f'  *** WARNING: collapse_strand=True for {modality} - '
+                  'each region/track is reduced to ONLY its largest-'
+                  "magnitude strand, DISCARDING the other strand(s)' "
+                  'values entirely. Set collapse_strand=False (the '
+                  'default) to see all strands as separate panels instead.')
 
-    if modality == 'CHIP_TF':
+    # Track identity is computed AFTER strand-collapsing is decided, since
+    # collapsing changes what "one track" means (see build_track_identity()'s
+    # docstring for include_strand).
+    modality_rows[TRACK_IDENTITY_COL] = build_track_identity(
+        modality_rows, include_strand=not collapse_strand
+    )
+
+    if top_n_tracks is not None or explicit_track_list is not None:
         modality_rows = select_top_tracks(
-            modality_rows, track_label_col='transcription_factor',
-            top_n=top_n_tf, explicit_labels=explicit_tf_list, verbose=verbose,
+            modality_rows, track_label_col=TRACK_IDENTITY_COL,
+            top_n=top_n_tracks or DEFAULT_TOP_N_TF,
+            explicit_labels=explicit_track_list, verbose=verbose,
         )
+        # This REMOVES tracks from the figure entirely (they get no panel) -
+        # it does NOT merge them with whatever is kept. Only runs if the
+        # caller explicitly asked for narrowing.
+
+    explicit_facet_requested = facet_by is not None
+    if facet_by is None:
+        facet_by = TRACK_IDENTITY_COL
+        # SAFE DEFAULT: one panel per distinct track - see docstring.
+
+    if pool_all:
+        facet_by = None
+        # pool_all overrides ANY facet_by (default or explicit) - one single
+        # panel, everything pooled, always with the warning/track-colouring
+        # below.
+
+    if log_scale is None:
+        log_scale = (modality == 'CHIP_TF')
+
+    if verbose:
+        print(f'[plot_modality_comparison] modality={modality} | '
+              f'facet_by={"pool_all (single panel)" if pool_all else facet_by} | '
+              f'collapse_strand={collapse_strand} | log_scale={log_scale}')
 
     # ── work out the facet list ─────────────────────────────────────────────
     if facet_by is not None and facet_by in modality_rows.columns:
         facet_values = sorted(modality_rows[facet_by].dropna().unique().tolist())
     else:
         facet_values = [None]
-        # A single "facet" representing the whole modality in one panel.
+        # A single facet - either pool_all=True, or facet_by ended up not
+        # being a real column (defensive fallback).
 
     n_facets = len(facet_values)
 
@@ -416,12 +482,8 @@ def plot_modality_comparison(
         1, n_facets,
         figsize=(fig_width_per_facet * n_facets, fig_height),
         squeeze=False,
-        # squeeze=False: ALWAYS returns a 2-D array of axes, even for
-        # n_facets == 1 - avoids a separate code path for the single-panel
-        # case below.
     )
     axes = axes[0]
-    # Flatten the (1, n_facets) array to a plain 1-D list of axes.
 
     region_sets_present = sorted(modality_rows[region_set_col].dropna().unique().tolist())
 
@@ -430,8 +492,6 @@ def plot_modality_comparison(
             rs: DEFAULT_REGION_SET_PALETTE[i % len(DEFAULT_REGION_SET_PALETTE)]
             for i, rs in enumerate(region_sets_present)
         }
-        # % (modulo): cycles the palette if there are more region sets than
-        # palette entries, rather than raising or leaving some uncoloured.
 
     for ax, facet_value in zip(axes, facet_values):
         if facet_value is not None:
@@ -439,86 +499,118 @@ def plot_modality_comparison(
         else:
             facet_rows = modality_rows
 
+        distinct_tracks_in_facet = sorted(facet_rows[TRACK_IDENTITY_COL].unique().tolist())
+        is_pooling = len(distinct_tracks_in_facet) > 1
+        # The ACTUAL test for whether this panel is pooling - not just
+        # "was facet_by overridden", since an overridden facet_by could
+        # still happen to correspond to exactly one track in some cases.
+
+        if is_pooling:
+            # Build a human-readable label per track (not the raw pipe-
+            # joined TRACK_IDENTITY_COL string) for the warning and legend.
+            track_label_lookup = (
+                facet_rows[[TRACK_IDENTITY_COL, 'name', 'biosample_name']]
+                .drop_duplicates(subset=[TRACK_IDENTITY_COL])
+                .set_index(TRACK_IDENTITY_COL)
+                .apply(lambda r: f"{r['name']} ({r['biosample_name']})", axis=1)
+                .to_dict()
+            )
+            track_color_map = {
+                tid: DEFAULT_TRACK_PALETTE[i % len(DEFAULT_TRACK_PALETTE)]
+                for i, tid in enumerate(distinct_tracks_in_facet)
+            }
+            if verbose:
+                facet_label = str(facet_value) if facet_value is not None else f'{modality} (all tracks pooled)'
+                print(f"  *** POOLING WARNING: facet '{facet_label}' combines "
+                      f"{len(distinct_tracks_in_facet)} DISTINCT TRACKS into "
+                      f"one shared box per region_set:")
+                for tid in distinct_tracks_in_facet:
+                    print(f'      - {track_label_lookup[tid]}')
+                print('      Points below are coloured BY TRACK (see legend), '
+                      'not by region_set, to make this merge visually explicit.')
+
         box_data = [
             facet_rows.loc[facet_rows[region_set_col] == rs, 'selected_value'].dropna().to_numpy()
             for rs in region_sets_present
         ]
-        # One array of values per region set, in the SAME order as
-        # region_sets_present, so box position <-> region-set identity is
-        # consistent across every facet in this figure.
-
         box_colors = [region_set_colors[rs] for rs in region_sets_present]
 
         bplot = ax.boxplot(
-            box_data, patch_artist=True,
-            # patch_artist=True: lets each box be filled with its own colour
-            # (matplotlib's boxplot does not fill boxes by default).
-            labels=region_sets_present,
-            showfliers=not show_points,
-            # If points are being overlaid individually below, suppress the
-            # boxplot's own outlier markers to avoid double-drawing them.
-            zorder=4,
-            # EXPLICIT, HIGH zorder: without this, matplotlib's default
-            # boxplot zorder (~2) sits BELOW the scatter overlay's zorder=3
-            # below, so a dense point cloud (e.g. skewed data like DNASE,
-            # where most values cluster near 0) visually paints OVER the
-            # box/whiskers/median line, hiding them completely even though
-            # they are correctly drawn underneath. 4 guarantees the box
-            # outline is always the TOP-MOST layer.
+            box_data, patch_artist=True, labels=region_sets_present,
+            showfliers=not show_points, zorder=4,
         )
         for patch, color in zip(bplot['boxes'], box_colors):
             patch.set_facecolor(mcolors.to_rgba(color, alpha=0.5))
-            # WHY to_rgba(..., alpha=0.5) INSTEAD OF patch.set_alpha(0.5):
-            # Patch.set_alpha() fades the ENTIRE artist - fill AND edge line
-            # together - which made the box outline nearly invisible
-            # (especially for dark fill colours like blue, where a
-            # half-transparent black edge blends straight into the fill).
-            # Baking the alpha into the FACECOLOR only, via an RGBA tuple,
-            # keeps the fill translucent while leaving the edge (set
-            # explicitly below) fully opaque and clearly visible.
             patch.set_edgecolor('black')
             patch.set_linewidth(1.4)
-            # An explicit, solid, reasonably thick edge - not left to
-            # whatever faded default resulted from the alpha bug above.
         for element_name in ('whiskers', 'caps', 'medians'):
             for line in bplot[element_name]:
                 line.set_zorder(5)
-                # One level ABOVE the box patches themselves (zorder=4), so
-                # the median line and whisker caps are never obscured by the
-                # box's own fill colour either.
                 line.set_linewidth(1.6)
-                # Thickened slightly so the median line is clearly visible
-                # against a busy point cloud, rather than a thin default
-                # line that is easy to lose visually even once un-hidden.
         for line in bplot['medians']:
             line.set_color('black')
             line.set_linewidth(2.0)
-            # Median specifically forced to solid black and made slightly
-            # thicker than whiskers/caps - it is the single most important
-            # summary line in the box, and needs to read clearly regardless
-            # of which region-set colour the box itself is filled with.
 
         if show_points:
             rng = np.random.default_rng(seed=0)
-            # Fixed seed: jitter position is reproducible across re-plots of
-            # the SAME data, so a figure is not visually different every
-            # time it happens to be regenerated.
-            for i, values in enumerate(box_data):
+            for i, rs in enumerate(region_sets_present):
+                rs_rows = facet_rows[
+                    (facet_rows[region_set_col] == rs) & facet_rows['selected_value'].notna()
+                ]
+                values = rs_rows['selected_value'].to_numpy()
                 jitter = rng.uniform(-0.08, 0.08, size=len(values))
+                if is_pooling:
+                    point_colors = [
+                        track_color_map[t] for t in rs_rows[TRACK_IDENTITY_COL].to_numpy()
+                    ]
+                    # Coloured BY TRACK, not by region_set - the whole point
+                    # of the pooling-warning path: a viewer must be able to
+                    # see at a glance that this box's points did not all
+                    # come from one track.
+                else:
+                    point_colors = box_colors[i]
+                    # Safe (non-pooling) path, UNCHANGED from before: every
+                    # point in this box came from the SAME single track, so
+                    # colouring by region_set is not misleading here.
                 ax.scatter(
                     np.full(len(values), i + 1) + jitter, values,
-                    color=box_colors[i], edgecolor='black', linewidth=0.3,
-                    s=12, alpha=0.7, zorder=3,
+                    color=point_colors, edgecolor='black', linewidth=0.3,
+                    s=12, alpha=0.7 if not is_pooling else 0.8, zorder=3,
                 )
 
-        title = str(facet_value) if facet_value is not None else modality
-        if facet_by == 'histone_mark' and facet_value is not None:
-            mark_color = HISTONE_COLORS.get(str(facet_value).upper(), DEFAULT_HISTONE_COLOR)
-            ax.set_title(title, color=mark_color, fontweight='bold')
-            # Title coloured using ag_plots' own HISTONE_COLORS - the visual
-            # consistency link with earlier per-region figures.
+            if is_pooling:
+                from matplotlib.lines import Line2D
+                legend_handles = [
+                    Line2D([0], [0], marker='o', linestyle='', markersize=6,
+                           markerfacecolor=track_color_map[tid], markeredgecolor='black',
+                           label=track_label_lookup[tid])
+                    for tid in distinct_tracks_in_facet
+                ]
+                ax.legend(handles=legend_handles, fontsize=5, loc='upper right',
+                          title='track (pooled)', title_fontsize=6)
+
+        # ── title ────────────────────────────────────────────────────────
+        if not explicit_facet_requested and not pool_all and facet_value is not None:
+            # SAFE DEFAULT path: facet_value is a TRACK_IDENTITY_COL string
+            # (ugly, pipe-joined) - build a readable title from the facet's
+            # own row instead of printing the raw composite key.
+            sample_row = facet_rows.iloc[0]
+            title = str(sample_row.get('name', facet_value))
+            if 'histone_mark' in facet_rows.columns and pd.notna(sample_row.get('histone_mark')):
+                title_color = HISTONE_COLORS.get(str(sample_row['histone_mark']).upper(), DEFAULT_HISTONE_COLOR)
+                ax.set_title(title, color=title_color, fontweight='bold', fontsize=8)
+            else:
+                ax.set_title(title, fontweight='bold', fontsize=8)
         else:
-            ax.set_title(title, fontweight='bold')
+            # pool_all -> facet_value is None -> title = modality name.
+            # Explicit coarser facet_by -> facet_value IS that column's own
+            # value (e.g. 'H3K4me1', 'CTCF') - use it directly, as before.
+            title = str(facet_value) if facet_value is not None else f'{modality} (pooled)'
+            if facet_by == 'histone_mark' and facet_value is not None:
+                mark_color = HISTONE_COLORS.get(str(facet_value).upper(), DEFAULT_HISTONE_COLOR)
+                ax.set_title(title, color=mark_color, fontweight='bold')
+            else:
+                ax.set_title(title, fontweight='bold')
 
         ax.set_xticklabels(region_sets_present, rotation=30, ha='right')
 
@@ -527,8 +619,6 @@ def plot_modality_comparison(
 
         ax.grid(axis='y', alpha=0.3)
 
-    # y-axis label: state WHICH statistic is being shown - critical, since
-    # different facets (histone marks) may show DIFFERENT statistics.
     stat_names_shown = sorted(modality_rows['selected_value_stat'].dropna().unique().tolist())
     ylabel = f"{modality} signal ({', '.join(stat_names_shown)})"
     axes[0].set_ylabel(ylabel)
@@ -539,30 +629,17 @@ def plot_modality_comparison(
     if verbose:
         print(f'  statistic(s) shown: {stat_names_shown}')
         print(f'  region set(s): {region_sets_present}')
+        print(f'  panel(s) drawn: {n_facets}')
         print(f"  underlying values are in the 'selected_value' column of "
-              'the (strand-collapsed / top-TF-filtered, if applicable) '
-              'table this function built internally. To run your OWN '
-              'statistical test (e.g. Mann-Whitney U between two region '
-              'sets), reproduce that table yourself with '
-              'collapse_strand_for_comparison() / select_top_tracks() as '
-              'needed, then compare the region_set groups\' '
-              "'selected_value' columns directly - this function does not "
-              'compute or display p-values itself.')
+              'the (strand-collapsed / narrowed, if applicable) table this '
+              'function built internally. To run your OWN statistical test '
+              '(e.g. Mann-Whitney U between two region sets), reproduce '
+              'that table yourself with collapse_strand_for_comparison() / '
+              "select_top_tracks() as needed, then compare the region_set "
+              "groups' 'selected_value' columns directly - this function "
+              'does not compute or display p-values itself.')
 
     plt.close(fig)
-    # WHY THIS IS NEEDED: Jupyter's inline matplotlib backend auto-displays
-    # every figure created during a cell's execution once that cell
-    # finishes - completely separately from Jupyter's own auto-display of
-    # the LAST expression in a cell (which, here, is this function's
-    # returned fig). Without plt.close(), BOTH mechanisms fire: the figure
-    # appears once from the inline backend's own end-of-cell sweep, and a
-    # second time from Jupyter re-displaying the returned object's repr -
-    # hence the same figure appearing twice. plt.close(fig) removes it from
-    # matplotlib's list of "currently open figures" (so the inline backend's
-    # sweep no longer picks it up), while the returned `fig` OBJECT itself
-    # is untouched and still renders correctly when it IS explicitly
-    # displayed (as the cell's return value, or via display(fig)).
-
     return fig
 
 

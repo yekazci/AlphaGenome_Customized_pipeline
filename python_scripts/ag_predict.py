@@ -595,7 +595,7 @@ def output_to_long(
     slice_to: Optional[genome.Interval] = None,
     slice_mode: str = DEFAULT_SLICE_MODE,
     extra_cols: Optional[Dict[str, Any]] = None,
-    verbose: bool = False,
+    verbose: bool = True,
 ) -> pd.DataFrame:
     """
     function contract ────────────────────────────────────────────────────────
@@ -765,7 +765,8 @@ def predictions_to_long(
             slice_to=slice_lookup.get(region_id),
             # .get() returns None when not slicing, which is the full-window path.
             slice_mode=slice_mode,
-            verbose=False,
+            verbose=True,
+            # to see if any track such as Splice junction is lost !!
         )
 
         if len(frame) > 0:
